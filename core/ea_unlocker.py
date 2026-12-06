@@ -260,7 +260,11 @@ class EAUnlocker:
             self.dst_config  = self.configs_dir / self.main_config
 
     def install_unlocker(self):
-        base_dir     = Path(os.path.dirname(os.path.abspath(__file__)))
+        if getattr(sys, 'frozen', False):
+            base_dir = Path(sys._MEIPASS)
+        else:
+            base_dir = Path(os.path.dirname(os.path.abspath(__file__)))        
+
         src_dll      = base_dir / self.client / self.dll_name
         src_config   = base_dir / self.main_config
         src_game_cfg = base_dir / self.game_config
