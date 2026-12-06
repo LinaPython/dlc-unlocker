@@ -1,6 +1,7 @@
+# --- core/ea_unlocker.py ---
 import os
 import re
-import glob
+import sys
 import shutil
 import datetime
 import subprocess
@@ -58,18 +59,35 @@ class EAUnlocker:
             base = base / stage
         if not base.exists():
             return None
+
+        candidates = []
         direct_path = base / "EA Desktop"
         if direct_path.exists():
-            return str(direct_path)
+            candidates.append(direct_path)
+
         try:
             for candidate in base.iterdir():
                 if candidate.is_dir():
                     ea_folder = candidate / "EA Desktop"
-                    if ea_folder.exists():
-                        return str(ea_folder)
+                    if ea_folder.exists() and ea_folder not in candidates:
+                        candidates.append(ea_folder)
         except PermissionError:
             pass
-        return None
+
+        if not candidates:
+            return None
+
+        return str(max(candidates, key=lambda p: p.stat().st_mtime))
+
+    def _find_ea_app_windows(self) -> str | None:
+        candidatos = [
+            Path("C:/Program Files/Electronic Arts/EA Desktop/EA Desktop"),
+            Path("C:/Program Files (x86)/Electronic Arts/EA Desktop/EA Desktop"),
+        ]
+        validos = [p for p in candidatos if p.exists()]
+        if not validos:
+            return None
+        return str(max(validos, key=lambda p: p.stat().st_mtime))
 
     def _get_prefix_name(self, appid, steamapps_path):
         prefix_name = f"Unknown prefix ({appid})"
@@ -174,6 +192,20 @@ class EAUnlocker:
         except Exception as e:
             print(f"Erro ao ler libraryfolders.vdf: {e}")
 
+    def _discover_windows(self):
+        ea_app = self._find_ea_app_windows()
+        if not ea_app:
+            self._fail("EA Desktop não encontrado. Instale o EA App e execute o jogo uma vez.")
+
+        appdata = Path(os.environ.get("APPDATA", ""))
+        localappdata = Path(os.environ.get("LOCALAPPDATA", ""))
+
+        self.all_prefix_paths.append("windows")
+        self.all_prefix_names.append("Windows (EA App)")
+        self.all_prefix_configs.append("")
+        self.all_prefix_users.append(os.environ.get("USERNAME", "user"))
+        self.all_prefix_ea_apps.append(ea_app)
+
     def discover_prefixes(self):
         self.all_prefix_paths = []
         self.all_prefix_names = []
@@ -181,10 +213,13 @@ class EAUnlocker:
         self.all_prefix_users = []
         self.all_prefix_ea_apps = []
 
-        self.get_wine_prefix()
-        self.get_lutris_prefixes()
-        self.get_bottles_prefixes()
-        self.get_steam_prefixes()
+        if sys.platform == "win32":
+            self._discover_windows()
+        else:
+            self.get_wine_prefix()
+            self.get_lutris_prefixes()
+            self.get_bottles_prefixes()
+            self.get_steam_prefixes()
 
         if not self.all_prefix_paths:
             self._fail("No prefixes found. Run the game once and then try again.")
@@ -193,31 +228,42 @@ class EAUnlocker:
         if index < 0 or index >= len(self.all_prefix_paths):
             self._fail("Invalid prefix index")
 
-        self.prefix_path    = Path(self.all_prefix_paths[index])
-        self.prefix_name    = self.all_prefix_names[index]
-        self.prefix_config  = self.all_prefix_configs[index]
-        self.prefix_user    = self.all_prefix_users[index]
-        self.prefix_ea_app  = self.all_prefix_ea_apps[index]
+        self.prefix_path   = Path(self.all_prefix_paths[index])
+        self.prefix_name   = self.all_prefix_names[index]
+        self.prefix_config = self.all_prefix_configs[index]
+        self.prefix_user   = self.all_prefix_users[index]
+        self.prefix_ea_app = self.all_prefix_ea_apps[index]
 
-        staged_ea_app = self._find_ea_app(self.prefix_path, "StagedEADesktop")
+        if sys.platform == "win32":
+            self.reg_path    = None
+            self.dst_dll     = Path(self.prefix_ea_app) / self.dll_name
+            self.dst_dll2    = None
 
-        self.reg_path  = self.prefix_path / "user.reg"
-        self.dst_dll   = Path(self.prefix_ea_app) / self.dll_name
-        self.dst_dll2  = Path(staged_ea_app) / self.dll_name if staged_ea_app else None
+            appdata      = Path(os.environ.get("APPDATA", ""))
+            localappdata = Path(os.environ.get("LOCALAPPDATA", ""))
 
-        appdata_rel      = f"AppData/Roaming/{self.unlocker_dir_base}"
-        localappdata_rel = f"AppData/Local/{self.unlocker_dir_base}"
+            self.configs_dir = appdata      / self.unlocker_dir_base
+            self.logs_dir    = localappdata / self.unlocker_dir_base
+            self.dst_config  = self.configs_dir / self.main_config
+        else:
+            staged_ea_app = self._find_ea_app(self.prefix_path, "StagedEADesktop")
 
-        self.configs_dir = self.prefix_path / self.users_dir / self.prefix_user / appdata_rel
-        self.logs_dir    = self.prefix_path / self.users_dir / self.prefix_user / localappdata_rel
-        self.dst_config  = self.configs_dir / self.main_config
+            self.reg_path = self.prefix_path / "user.reg"
+            self.dst_dll  = Path(self.prefix_ea_app) / self.dll_name
+            self.dst_dll2 = Path(staged_ea_app) / self.dll_name if staged_ea_app else None
+
+            appdata_rel      = f"AppData/Roaming/{self.unlocker_dir_base}"
+            localappdata_rel = f"AppData/Local/{self.unlocker_dir_base}"
+
+            self.configs_dir = self.prefix_path / self.users_dir / self.prefix_user / appdata_rel
+            self.logs_dir    = self.prefix_path / self.users_dir / self.prefix_user / localappdata_rel
+            self.dst_config  = self.configs_dir / self.main_config
 
     def install_unlocker(self):
-        """Instala version.dll, config.ini e g_TS4.ini no prefixo selecionado."""
-        base_dir = Path(os.path.dirname(os.path.abspath(__file__)))
-        src_dll        = base_dir / self.client / self.dll_name
-        src_config     = base_dir / self.main_config
-        src_game_cfg   = base_dir / self.game_config
+        base_dir     = Path(os.path.dirname(os.path.abspath(__file__)))
+        src_dll      = base_dir / self.client / self.dll_name
+        src_config   = base_dir / self.main_config
+        src_game_cfg = base_dir / self.game_config
 
         if not src_dll.exists():
             self._fail(f"{src_dll} não encontrado. Extraia todos os arquivos.")
@@ -228,32 +274,33 @@ class EAUnlocker:
 
         self.configs_dir.mkdir(parents=True, exist_ok=True)
 
-        shutil.copy2(src_config,   self.dst_config)
+        shutil.copy2(src_config, self.dst_config)
         self._success("config.ini copiado!")
 
         shutil.copy2(src_game_cfg, self.configs_dir / self.game_config)
         self._success("g_TS4.ini copiado!")
 
-        timestamp = int(datetime.datetime.now().timestamp())
-        reg_content = (
-            f"\n[Software\\\\Wine\\\\DllOverrides] {timestamp}\n"
-            f"\"version\"=\"native,builtin\"\n"
-        )
-        with open(self.reg_path, "a") as f:
-            f.write(reg_content)
+        if sys.platform != "win32" and self.reg_path:
+            timestamp = int(datetime.datetime.now().timestamp())
+            reg_content = (
+                f"\n[Software\\\\Wine\\\\DllOverrides] {timestamp}\n"
+                f"\"version\"=\"native,builtin\"\n"
+            )
+            with open(self.reg_path, "a") as f:
+                f.write(reg_content)
 
         shutil.copy2(src_dll, self.dst_dll)
-        self._success("version.dll instalado!")
+        self._success(f"version.dll instalado em: {self.dst_dll}")
 
         if self.dst_dll2:
             try:
                 shutil.copy2(src_dll, self.dst_dll2)
-                self._success("version.dll instalado no StagedEADesktop também!")
+                self._success(f"version.dll instalado em: {self.dst_dll2}")
             except Exception:
                 pass
 
     def uninstall_unlocker(self):
-        if self.configs_dir.exists():
+        if self.configs_dir and self.configs_dir.exists():
             shutil.rmtree(self.configs_dir)
             self._success("Pasta de configs removida!")
             try:
@@ -261,7 +308,7 @@ class EAUnlocker:
             except OSError:
                 pass
 
-        if self.logs_dir.exists():
+        if self.logs_dir and self.logs_dir.exists():
             shutil.rmtree(self.logs_dir)
             self._success("Pasta de logs removida!")
             try:
@@ -277,14 +324,14 @@ class EAUnlocker:
             self.dst_dll2.unlink()
 
     def open_configs_folder(self):
-        if self.configs_dir.exists():
+        if self.configs_dir and self.configs_dir.exists():
             self._open_file_explorer(self.configs_dir)
             self._success("Pasta de configs aberta!")
         else:
             self._warn("Pasta de configs não encontrada. Instale o Unlocker primeiro.")
 
     def open_logs_folder(self):
-        if self.logs_dir.exists():
+        if self.logs_dir and self.logs_dir.exists():
             self._open_file_explorer(self.logs_dir)
             self._success("Pasta de logs aberta!")
         else:
