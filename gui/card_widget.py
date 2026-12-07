@@ -5,7 +5,7 @@ import threading
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import Qt, Signal, QObject
+from PySide6.QtCore import Qt, Signal, QObject, QVariantAnimation, QAbstractAnimation
 from PySide6.QtGui import QPixmap, QPainter, QPainterPath
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QVBoxLayout,
@@ -13,7 +13,14 @@ from PySide6.QtWidgets import (
 )
 
 from core.downloader import formatar_tamanho
+import sys
 
+def _cache_dir() -> Path:
+    if getattr(sys, 'frozen', False):
+        return Path.home() / "AppData" / "Roaming" / "DLC-Unlocker" / "configs" / "img_cache"
+    return Path(__file__).resolve().parent.parent / "configs" / "img_cache"
+
+_CACHE_DIR = _cache_dir()
 _CACHE_DIR = Path(__file__).resolve().parent.parent / "configs" / "img_cache"
 
 _TAG_ID: dict[str, str] = {
@@ -26,7 +33,6 @@ _TAG_ID: dict[str, str] = {
 
 
 def _rounded_pixmap(px: QPixmap, radius: int = 10) -> QPixmap:
-    """Recorta o pixmap com bordas arredondadas."""
     result = QPixmap(px.size())
     result.fill(Qt.GlobalColor.transparent)
     painter = QPainter(result)
@@ -40,7 +46,6 @@ def _rounded_pixmap(px: QPixmap, radius: int = 10) -> QPixmap:
 
 
 def _fetch_image(url: str, cache_path: Path, callback: Callable[[QPixmap], None]) -> None:
-    """Baixa imagem em thread separada, salva em cache, chama callback com QPixmap."""
     try:
         if cache_path.exists():
             px = QPixmap(str(cache_path))
@@ -71,6 +76,63 @@ class _ImageSignal(QObject):
     ready = Signal(QPixmap)
 
 
+class HoverThumbnail(QLabel):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(110, 110)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._pixmap = QPixmap()
+        self._current_size = 76.0
+        self._target_size = 76.0
+        
+        self._animation = QVariantAnimation(self)
+        self._animation.setDuration(200)
+        self._animation.valueChanged.connect(self._on_animation_value)
+        
+    def set_hover_pixmap(self, px: QPixmap):
+        self._pixmap = px
+        self._update_pixmap()
+        
+    def _update_pixmap(self):
+        if self._pixmap.isNull():
+            return
+        size = int(self._current_size)
+        scaled_px = self._pixmap.scaled(
+            size, size,
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation
+        )
+        if scaled_px.width() > size or scaled_px.height() > size:
+            x = (scaled_px.width() - size) // 2
+            y = (scaled_px.height() - size) // 2
+            scaled_px = scaled_px.copy(x, y, size, size)
+        
+        rounded_px = _rounded_pixmap(scaled_px, radius=10)
+        super().setPixmap(rounded_px)
+        
+    def enterEvent(self, event):
+        self._target_size = 110.0
+        if self._animation.state() == QAbstractAnimation.State.Running:
+            self._animation.stop()
+        self._animation.setStartValue(self._current_size)
+        self._animation.setEndValue(self._target_size)
+        self._animation.start()
+        super().enterEvent(event)
+        
+    def leaveEvent(self, event):
+        self._target_size = 76.0
+        if self._animation.state() == QAbstractAnimation.State.Running:
+            self._animation.stop()
+        self._animation.setStartValue(self._current_size)
+        self._animation.setEndValue(self._target_size)
+        self._animation.start()
+        super().leaveEvent(event)
+        
+    def _on_animation_value(self, value):
+        self._current_size = float(value)
+        self._update_pixmap()
+
+
 class CardArquivo(QFrame):
     sinal_update = Signal(dict)
 
@@ -89,7 +151,9 @@ class CardArquivo(QFrame):
         self._on_baixar   = on_baixar
         self._on_cancelar = on_cancelar
 
-        self.setFixedHeight(100)
+        # Ajustado para 134px para acomodar o tamanho máximo do thumbnail (110px) 
+        # + margens (12px topo + 12px base) sem clipping e sem shift de layout.
+        self.setFixedHeight(134)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         root = QHBoxLayout(self)
@@ -101,9 +165,7 @@ class CardArquivo(QFrame):
 
         tag_id = _TAG_ID.get(item.get("tag", ""), "tag_default")
 
-        self.lbl_thumb = QLabel()
-        self.lbl_thumb.setFixedSize(76, 76)
-        self.lbl_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_thumb = HoverThumbnail()
         self.lbl_thumb.setObjectName(tag_id)
         self.lbl_thumb.setText(item.get("tag", ""))
         self.lbl_thumb.setWordWrap(True)
@@ -168,17 +230,7 @@ class CardArquivo(QFrame):
         self.sinal_update.connect(self._aplicar_update)
 
     def _aplicar_imagem(self, px: QPixmap) -> None:
-        px = px.scaled(
-            76, 76,
-            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        if px.width() > 76 or px.height() > 76:
-            x = (px.width()  - 76) // 2
-            y = (px.height() - 76) // 2
-            px = px.copy(x, y, 76, 76)
-        px = _rounded_pixmap(px, radius=10)
-        self.lbl_thumb.setPixmap(px)
+        self.lbl_thumb.set_hover_pixmap(px)
         self.lbl_thumb.setText("")
         self.lbl_thumb.setObjectName("lbl_thumb")
         self.lbl_thumb.setStyleSheet("background: transparent; border: none;")
